@@ -178,6 +178,167 @@ function solveLine(sc: Scratch, line: Int8Array, clue: number[]): boolean {
   return true;
 }
 
+
+// ---- Belief propagation (counting DP over the line automaton) ----
+// Factors are rows/cols; messages are per-cell P(filled). Fixed cells are
+// clamped (weight 1 for their value, 0 for the other). Deterministic: fixed
+// round count, no randomness, no clock.
+interface BPLine { L: number; k: number; S: number; transF: Int32Array; transE: Int32Array; accept: Uint8Array; }
+function buildBPLine(lens: number[], L: number): BPLine {
+  const k = lens.length;
+  const off: number[] = new Array(k).fill(0);
+  let s = 0;
+  for (let j = 0; j < k; j++) { off[j] = s; s += lens[j]!; }
+  const S = (k + 1) + s;
+  const transF = new Int32Array(S).fill(-1);
+  const transE = new Int32Array(S).fill(-1);
+  const accept = new Uint8Array(S);
+  for (let j = 0; j <= k; j++) { transE[j] = j; if (j < k) transF[j] = (k + 1) + off[j]!; }
+  for (let j = 0; j < k; j++) for (let r = 1; r <= lens[j]!; r++) {
+    const id = (k + 1) + off[j]! + (r - 1);
+    if (r < lens[j]!) transF[id] = id + 1;
+    if (r === lens[j]!) transE[id] = j + 1;
+  }
+  accept[k] = 1;
+  if (k > 0) accept[(k + 1) + off[k - 1]! + (lens[k - 1]! - 1)] = 1;
+  return { L, k, S, transF, transE, accept };
+}
+function bpLineMarginals(info: BPLine, wF: Float64Array, wE: Float64Array): Float64Array {
+  const { L, S, transF, transE, accept } = info;
+  const fwd = new Float64Array((L + 1) * S);
+  fwd[0] = 1;
+  for (let i = 0; i < L; i++) {
+    const base = i * S, nb = (i + 1) * S;
+    for (let st = 0; st < S; st++) {
+      const v = fwd[base + st]!;
+      if (v === 0) continue;
+      const nf = transF[st]!;
+      if (nf >= 0) fwd[nb + nf] += v * wF[i]!;
+      const ne = transE[st]!;
+      if (ne >= 0) fwd[nb + ne] += v * wE[i]!;
+    }
+    let mx = 0;
+    for (let st = 0; st < S; st++) if (fwd[nb + st]! > mx) mx = fwd[nb + st]!;
+    if (mx > 0 && (mx > 1e100 || mx < 1e-100)) { const sc = 1 / mx; for (let st = 0; st < S; st++) fwd[nb + st] *= sc; }
+  }
+  const bwd = new Float64Array((L + 1) * S);
+  for (let st = 0; st < S; st++) if (accept[st]) bwd[L * S + st] = 1;
+  for (let i = L - 1; i >= 0; i--) {
+    const base = i * S, nb = (i + 1) * S;
+    for (let st = 0; st < S; st++) {
+      let tot = 0;
+      const nf = transF[st]!;
+      if (nf >= 0) tot += wF[i]! * bwd[nb + nf]!;
+      const ne = transE[st]!;
+      if (ne >= 0) tot += wE[i]! * bwd[nb + ne]!;
+      bwd[base + st] = tot;
+    }
+    let mx = 0;
+    for (let st = 0; st < S; st++) if (bwd[base + st]! > mx) mx = bwd[base + st]!;
+    if (mx > 0 && (mx > 1e100 || mx < 1e-100)) { const sc = 1 / mx; for (let st = 0; st < S; st++) bwd[base + st] *= sc; }
+  }
+  const pF = new Float64Array(L);
+  for (let i = 0; i < L; i++) {
+    const base = i * S, nb = (i + 1) * S;
+    let num = 0, den = 0;
+    for (let st = 0; st < S; st++) {
+      const v = fwd[base + st]!;
+      if (v === 0) continue;
+      const nf = transF[st]!;
+      if (nf >= 0) { const t = v * wF[i]! * bwd[nb + nf]!; num += t; den += t; }
+      const ne = transE[st]!;
+      if (ne >= 0) { const t = v * wE[i]! * bwd[nb + ne]!; den += t; }
+    }
+    pF[i] = den > 0 ? num / den : 0.5;
+  }
+  return pF;
+}
+const bpClamp = (v: number): number => Math.min(0.999999, Math.max(0.000001, v));
+// Beliefs P(cell filled) after `rounds` of loopy BP, given the current partial grid
+// (UNKNOWN cells free, others clamped). Returns beliefs + cell order (most confident first).
+function computeBeliefs(p: Puzzle, grid: Int8Array, rounds: number): { belief: Float64Array; order: number[] } {
+  const { width: W, height: H } = p;
+  const rowInfo = p.rows.map((c) => buildBPLine(c, W));
+  const colInfo = p.cols.map((c) => buildBPLine(c, H));
+  const mRF = Array.from({ length: H }, () => new Float64Array(W).fill(0.5));
+  const mCF = Array.from({ length: W }, () => new Float64Array(H).fill(0.5));
+  const wF = new Float64Array(Math.max(W, H));
+  const wE = new Float64Array(Math.max(W, H));
+  for (let r = 0; r < rounds; r++) {
+    for (let y = 0; y < H; y++) {
+      for (let x = 0; x < W; x++) {
+        const g = grid[y * W + x]!;
+        const m = g === FILLED ? 1 : g === EMPTY ? 0 : bpClamp(mCF[x]![y]!);
+        wF[x] = m; wE[x] = 1 - m;
+      }
+      const pF = bpLineMarginals(rowInfo[y]!, wF.subarray(0, W), wE.subarray(0, W));
+      for (let x = 0; x < W; x++) {
+        if (grid[y * W + x] !== UNKNOWN) { mRF[y]![x] = grid[y * W + x] === FILLED ? 0.999999 : 0.000001; continue; }
+        const incoming = bpClamp(mCF[x]![y]!);
+        const marg = bpClamp(pF[x]!);
+        const a = marg / incoming, b = (1 - marg) / (1 - incoming);
+        mRF[y]![x] = bpClamp(a / (a + b));
+      }
+    }
+    for (let x = 0; x < W; x++) {
+      for (let y = 0; y < H; y++) {
+        const g = grid[y * W + x]!;
+        const m = g === FILLED ? 1 : g === EMPTY ? 0 : bpClamp(mRF[y]![x]!);
+        wF[y] = m; wE[y] = 1 - m;
+      }
+      const pF = bpLineMarginals(colInfo[x]!, wF.subarray(0, H), wE.subarray(0, H));
+      for (let y = 0; y < H; y++) {
+        if (grid[y * W + x] !== UNKNOWN) { mCF[x]![y] = grid[y * W + x] === FILLED ? 0.999999 : 0.000001; continue; }
+        const incoming = bpClamp(mRF[y]![x]!);
+        const marg = bpClamp(pF[y]!);
+        const a = marg / incoming, b = (1 - marg) / (1 - incoming);
+        mCF[x]![y] = bpClamp(a / (a + b));
+      }
+    }
+  }
+  const belief = new Float64Array(W * H);
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+    if (grid[y * W + x] === FILLED) { belief[y * W + x] = 1; continue; }
+    if (grid[y * W + x] === EMPTY) { belief[y * W + x] = 0; continue; }
+    const a = bpClamp(mRF[y]![x]!) * bpClamp(mCF[x]![y]!);
+    const b = (1 - bpClamp(mRF[y]![x]!)) * (1 - bpClamp(mCF[x]![y]!));
+    belief[y * W + x] = a / (a + b);
+  }
+  const order: number[] = [];
+  for (let i = 0; i < W * H; i++) if (grid[i] === UNKNOWN) order.push(i);
+  order.sort((a, b) => Math.abs(belief[b]! - 0.5) - Math.abs(belief[a]! - 0.5) || a - b);
+  return { belief, order };
+}
+
+// BP-guided DFS: propagate, then branch on the most confident unknown cell
+// (root BP order), belief value first. No probing inside: beliefs are the guide.
+function dfsBP(p: Puzzle, grid: Int8Array, sc: Scratch, belief: Float64Array, order: number[], nodeLimit: number, depth: number, seed: number[] | null = null): boolean {
+  if (++budget.nodes > nodeLimit) return false;
+  // The grid handed in is already at a fixed point except for the branched
+  // cell (seeded by the caller); re-solving every line per node is ~137x
+  // the work of seeding just that cell's row and column.
+  const status = propagate(p, grid, sc, seed);
+  if (status === 'solved') return true;
+  if (status !== 'stuck') return false;
+  let cell = -1;
+  for (const c of order) if (grid[c] === UNKNOWN) { cell = c; break; }
+  if (cell < 0) return false;
+  const first = belief[cell]! >= 0.5 ? FILLED : EMPTY;
+  const second = first === FILLED ? EMPTY : FILLED;
+  const cy = (cell / p.width) | 0;
+  const cx = cell % p.width;
+  for (const v of [first, second]) {
+    const g = grid.slice();
+    g[cell] = v;
+    if (dfsBP(p, g, sc, belief, order, nodeLimit, depth + 1, [cy, p.height + cx])) {
+      grid.set(g);
+      return true;
+    }
+    if (budget.lineSolves > activeLineSolveLimit || budget.nodes > nodeLimit) return false;
+  }
+  return false;
+}
+
 // Count the placements of `clue` consistent with `line`, capped at cap + 1
 // (returns cap + 1 when there are more). Counting DP, same recurrences as above.
 function countPlacements(sc: Scratch, line: Int8Array, clue: number[], cap: number): number {
@@ -250,6 +411,26 @@ function enumPlacements(line: Int8Array, clue: number[], limit: number): number[
 
 type PropStatus = 'solved' | 'stuck' | 'contradiction' | 'budget';
 
+
+// Direct check: does a fully-known line satisfy its clue? (O(L), no DP.)
+function lineMatchesClue(line: Int8Array, clue: number[]): boolean {
+  let bi = 0;
+  let run = 0;
+  for (let i = 0; i < line.length; i++) {
+    if (line[i] === FILLED) run++;
+    else if (run > 0) {
+      if (bi >= clue.length || clue[bi] !== run) return false;
+      bi++;
+      run = 0;
+    }
+  }
+  if (run > 0) {
+    if (bi >= clue.length || clue[bi] !== run) return false;
+    bi++;
+  }
+  return bi === clue.length;
+}
+
 // Propagate line solving to a fixed point on `grid` (mutated in place).
 // `seed` lists the line ids to start dirty (0..H-1 rows, H..H+W-1 columns);
 // null seeds every line. A trial that sets one cell seeds just its row+column.
@@ -298,7 +479,13 @@ function propagate(p: Puzzle, grid: Int8Array, sc: Scratch, seed: number[] | nul
     }
     let unknown = 0;
     for (let i = 0; i < line.length; i++) if (line[i] === UNKNOWN) unknown++;
-    if (unknown === 0) continue;
+    if (unknown === 0) {
+      // A full line is never re-solved, so validate it directly: cells set by
+      // different perpendicular lines can jointly violate this line's clue,
+      // and skipping the check would let a wrong grid pass as 'solved'.
+      if (!lineMatchesClue(line, clue)) return 'contradiction';
+      continue;
+    }
     if (++budget.lineSolves > activeLineSolveLimit) return 'budget';
     if (!solveLine(sc, line, clue)) return 'contradiction';
     if (isRow) {
@@ -640,7 +827,26 @@ function solvePuzzle(p: Puzzle): Int8Array {
     GLOBAL_LINE_SOLVE_LIMIT,
   );
   const nodeLimit = budget.nodes + PER_INSTANCE_NODE_LIMIT;
-  const solved = dfs(p, grid, sc, nodeLimit, 0);
+  // Phase 1: BP-guided DFS (root beliefs, confidence order). Cheap when beliefs
+  // are near-decisive; capped so a bad instance cannot starve the fallback.
+  const bpNodeLimit = budget.nodes + 20000;
+  const g0 = grid.slice();
+  const st0 = propagate(p, g0, sc, null);
+  let solved = false;
+  if (st0 === 'stuck') {
+    const { belief, order } = computeBeliefs(p, g0, 60);
+    const g1 = g0.slice();
+    solved = dfsBP(p, g1, sc, belief, order, bpNodeLimit, 0);
+    if (solved) grid.set(g1);
+  } else if (st0 === 'solved') {
+    grid.set(g0);
+    solved = true;
+  }
+  // Phase 2: the exact solver as fallback (only if BP-DFS did not solve).
+  if (!solved) {
+    grid.fill(UNKNOWN);
+    solved = dfs(p, grid, sc, nodeLimit, 0);
+  }
   void solved;
   return grid;
 }
